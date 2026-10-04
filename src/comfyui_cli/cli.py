@@ -58,7 +58,18 @@ def node_add(node_id: str, url: str, user: str, password: str, name: str, blocki
 def node_list() -> None:
     """List all registered nodes."""
     nodes = node_db.list_nodes()
-    output.ok("ok", {"nodes": nodes})
+    reserved = sum(1 for n in nodes if n.get("reserved"))
+    output.ok(
+        f"{len(nodes)} node(s), {reserved} reserved",
+        {"nodes": nodes, "reserved_count": reserved},
+    )
+
+
+@node.command("release")
+def node_release() -> None:
+    """Clear reservations left behind by a run that died before releasing."""
+    count = node_manager.release_all()
+    output.ok(f"Released {count} node(s)", {"released": count})
 
 
 @node.command("remove")
@@ -294,6 +305,9 @@ def run_cmd(
         output.error(str(exc))
 
     # -- execute ------------------------------------------------------------
+    # select_node() reserved this node; it must be released however the run
+    # ends, or it stays unavailable to every other run until the reservation
+    # expires. output.error() exits, so the release has to be a finally.
     try:
         result = executor_run(
             workflow_source=workflow_config,
@@ -304,6 +318,8 @@ def run_cmd(
         )
     except (ComfyUICLIError, node_db.NodeNotFoundError) as exc:
         output.error(str(exc))
+    finally:
+        node_manager.release_node(getattr(api, "node_id", ""), task_id)
 
     msg = (
         f"Workflow completed — text output"

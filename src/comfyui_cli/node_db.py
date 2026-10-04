@@ -9,31 +9,211 @@ from typing import Any
 
 from .workflow_db import ensure_db, find_project_root, get_connection
 
+# A node is reserved from the moment it is selected until its run finishes.
+# Without this, selection is stateless: several `run` processes started at the
+# same instant all see every node idle and all pick the same one, because a node
+# only looks busy once the job has actually been submitted to it.
+#
+# The reservation is deliberately short-lived and needs to be: once the job is
+# submitted, the node's own queue (``queue_running``) reports it busy and the
+# live probe takes over. The reservation only has to cover the gap between
+# selecting a node and submitting to it — the upload window — so a stale
+# reservation expires quickly rather than stranding a healthy node after a
+# crash. Override with COMFYUI_SCHEDULER_RESERVATION_TTL (seconds).
+DEFAULT_RESERVATION_TTL = 900.0
+
+
+def reservation_ttl() -> float:
+    """How long a reservation is honoured before it is treated as abandoned."""
+    raw = os.environ.get("COMFYUI_SCHEDULER_RESERVATION_TTL", "")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_RESERVATION_TTL
+    return value if value > 0 else DEFAULT_RESERVATION_TTL
+
+
+def _now() -> str:
+    """Fixed-width UTC timestamp; lexicographic order equals chronological.
+
+    The reservation queries compare these as strings, so the format must not
+    vary in width or offset.
+
+    Microsecond resolution is required, not cosmetic: the least-recently-used
+    ordering is what rotates between free nodes, and whole-second timestamps
+    made every node claimed in the same second compare equal — so the tie fell
+    back to ``id ASC`` and the rotation collapsed onto the first node again.
+    """
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
 
 def _node_table() -> str:
     return """
         CREATE TABLE IF NOT EXISTS node (
-            id         TEXT PRIMARY KEY,
-            url        TEXT    NOT NULL,
-            user       TEXT    NOT NULL DEFAULT '',
-            password   TEXT    NOT NULL DEFAULT '',
-            name       TEXT    NOT NULL DEFAULT '',
-            blocking   INTEGER NOT NULL DEFAULT 1,
-            created_at TEXT    NOT NULL,
-            updated_at TEXT    NOT NULL
+            id           TEXT PRIMARY KEY,
+            url          TEXT    NOT NULL,
+            user         TEXT    NOT NULL DEFAULT '',
+            password     TEXT    NOT NULL DEFAULT '',
+            name         TEXT    NOT NULL DEFAULT '',
+            blocking     INTEGER NOT NULL DEFAULT 1,
+            created_at   TEXT    NOT NULL,
+            updated_at   TEXT    NOT NULL,
+            last_used_at TEXT    NOT NULL DEFAULT '',
+            reserved_at  TEXT    NOT NULL DEFAULT '',
+            reserved_by  TEXT    NOT NULL DEFAULT ''
         )
     """
 
 
-def add_node(node_id: str, url: str, user: str = "", password: str = "",
-             name: str = "", blocking: bool = True) -> None:
-    """Upsert a node by *node_id*."""
+# Columns added after the first release. ``CREATE TABLE IF NOT EXISTS`` leaves an
+# existing table alone, so a database created by an older version needs them
+# added explicitly.
+_ADDED_COLUMNS = (
+    ("last_used_at", "TEXT NOT NULL DEFAULT ''"),
+    ("reserved_at", "TEXT NOT NULL DEFAULT ''"),
+    ("reserved_by", "TEXT NOT NULL DEFAULT ''"),
+)
+
+
+def _open() -> Any:
+    """Open the node database with the table and any new columns in place."""
     project_root = find_project_root(Path.cwd())
     db_path = ensure_db(project_root)
     conn = get_connection(db_path)
     conn.execute(_node_table())
 
-    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(node)")}
+    for column, declaration in _ADDED_COLUMNS:
+        if column not in existing:
+            conn.execute(f"ALTER TABLE node ADD COLUMN {column} {declaration}")
+    conn.commit()
+    return conn
+
+
+def _row_to_node(row: Any) -> dict[str, Any]:
+    reserved_at = row[7] or ""
+    return {
+        "id": row[0],
+        "url": os.path.expandvars(row[1]),
+        "user": row[2],
+        "password": row[3],
+        "name": row[4],
+        "blocking": bool(row[5]),
+        "last_used_at": row[6] or "",
+        "reserved_at": reserved_at,
+        "reserved_by": row[8] or "",
+        # Whether the reservation is live RIGHT NOW. The raw timestamp needs the
+        # TTL to interpret, so report the conclusion rather than making every
+        # caller re-derive it.
+        "reserved": bool(reserved_at) and reserved_at >= _stale_before(),
+    }
+
+
+def _stale_before(ttl: float | None = None) -> str:
+    """The cutoff below which a reservation counts as abandoned."""
+    ttl = reservation_ttl() if ttl is None else ttl
+    return datetime.fromtimestamp(
+        datetime.now(timezone.utc).timestamp() - ttl, tz=timezone.utc
+    ).isoformat(timespec="microseconds")
+
+
+_NODE_COLUMNS = ("id, url, user, password, name, blocking, "
+                 "last_used_at, reserved_at, reserved_by")
+
+
+def claim_node(eligible_ids: list[str], task_id: str,
+               ttl: float | None = None) -> dict[str, Any] | None:
+    """Atomically reserve the least-recently-used eligible node.
+
+    Two properties matter, and neither is optional:
+
+    * **Atomicity.** Read-then-write happens inside a single ``BEGIN IMMEDIATE``
+      transaction, so concurrent ``run`` processes are serialised on the claim.
+      Reading first and writing afterwards would leave exactly the race this
+      function exists to close.
+    * **Least-recently-used ordering.** Among free nodes the oldest
+      ``last_used_at`` wins — never the lowest id. Ordering by id makes the
+      first-listed node win every tie, which is how a whole burst ended up on
+      one node while five sat idle.
+
+    Returns the claimed node, or None when every eligible node is already
+    reserved by another run.
+    """
+    if not eligible_ids:
+        return None
+
+    stale_before = _stale_before(ttl)
+
+    conn = _open()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        placeholders = ",".join("?" * len(eligible_ids))
+        row = conn.execute(
+            f"""
+            SELECT {_NODE_COLUMNS} FROM node
+            WHERE id IN ({placeholders})
+              AND (reserved_at = '' OR reserved_at < ?)
+            ORDER BY last_used_at ASC, id ASC
+            LIMIT 1
+            """,
+            (*eligible_ids, stale_before),
+        ).fetchone()
+
+        if row is None:
+            conn.execute("ROLLBACK")
+            return None
+
+        now = _now()
+        conn.execute(
+            "UPDATE node SET last_used_at = ?, reserved_at = ?, reserved_by = ? "
+            "WHERE id = ?",
+            (now, now, task_id, row[0]),
+        )
+        conn.execute("COMMIT")
+        return _row_to_node(row)
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise
+    finally:
+        conn.close()
+
+
+def release_node(node_id: str, task_id: str = "") -> bool:
+    """Drop a node's reservation. Returns False if it was not reserved by us.
+
+    Matching on the task id keeps a late release (a run that finished after its
+    own reservation had already gone stale and been reclaimed) from clearing the
+    reservation of whoever holds the node now.
+    """
+    if not node_id:
+        return False
+    conn = _open()
+    try:
+        if task_id:
+            cursor = conn.execute(
+                "UPDATE node SET reserved_at = '', reserved_by = '' "
+                "WHERE id = ? AND reserved_by = ?",
+                (node_id, task_id),
+            )
+        else:
+            cursor = conn.execute(
+                "UPDATE node SET reserved_at = '', reserved_by = '' WHERE id = ?",
+                (node_id,),
+            )
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+def add_node(node_id: str, url: str, user: str = "", password: str = "",
+             name: str = "", blocking: bool = True) -> None:
+    """Upsert a node by *node_id*."""
+    conn = _open()
+    now = _now()
     expanded_url = os.path.expandvars(url).rstrip("/")
     conn.execute(
         """
@@ -60,25 +240,17 @@ def list_nodes() -> list[dict[str, Any]]:
     except FileNotFoundError:
         return []
     db_path = ensure_db(project_root)
-    conn = get_connection(db_path)
-    conn.execute(_node_table())
-    rows = conn.execute(
-        "SELECT id, url, user, password, name, blocking FROM node ORDER BY id"
-    ).fetchall()
+    if not db_path.exists():
+        return []
+    conn = _open()
+    rows = conn.execute(f"SELECT {_NODE_COLUMNS} FROM node ORDER BY id").fetchall()
     conn.close()
-    return [
-        {"id": r[0], "url": os.path.expandvars(r[1]), "user": r[2],
-         "password": r[3], "name": r[4], "blocking": bool(r[5])}
-        for r in rows
-    ]
+    return [_row_to_node(r) for r in rows]
 
 
 def remove_node(key: str) -> None:
     key = key.rstrip("/")
-    project_root = find_project_root(Path.cwd())
-    db_path = ensure_db(project_root)
-    conn = get_connection(db_path)
-    conn.execute(_node_table())
+    conn = _open()
     cursor = conn.execute(
         "DELETE FROM node WHERE id = ? OR url = ? OR name = ?", (key, key, key)
     )
@@ -90,10 +262,7 @@ def remove_node(key: str) -> None:
 
 
 def clear_nodes() -> None:
-    project_root = find_project_root(Path.cwd())
-    db_path = ensure_db(project_root)
-    conn = get_connection(db_path)
-    conn.execute(_node_table())
+    conn = _open()
     conn.execute("DELETE FROM node")
     conn.commit()
     conn.close()

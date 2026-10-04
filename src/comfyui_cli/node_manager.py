@@ -9,8 +9,10 @@ from typing import Any
 from . import output
 from .api import ComfyUIApi
 from .node_db import add_node as _add_node
+from .node_db import claim_node as _claim_node
 from .node_db import clear_nodes as _clear_nodes
 from .node_db import list_nodes as _list_nodes
+from .node_db import release_node as _release_node
 from .node_db import remove_node as _remove_node
 from .node_db import NodeNotFoundError
 
@@ -19,6 +21,8 @@ __all__ = [
     "add_node",
     "clear_nodes",
     "list_nodes",
+    "release_all",
+    "release_node",
     "remove_node",
     "select_node",
     "to_api",
@@ -43,14 +47,27 @@ def clear_nodes() -> None:
 
 
 def select_node(task_id: str = "") -> ComfyUIApi:
-    """Select a node with scheduling logic.
+    """Select a node with scheduling logic, and RESERVE it.
 
     Rules (in priority order):
-    1. If any blocking node is idle (queue_running == 0), pick it.
+    1. Among blocking nodes that are reachable, idle (``queue_running == 0``)
+       and not already reserved, claim the least-recently-used one.
     2. Otherwise, if any non-blocking proxy node exists, pick it (it exposes
        only POST /execute and handles concurrency internally, so it is always
        eligible).
-    3. Otherwise (all nodes are blocking and busy), wait for one to become idle.
+    3. Otherwise (all nodes are blocking and busy or reserved), wait for one to
+       free up.
+
+    The reservation in step 1 is what makes load balancing work. Selection used
+    to be stateless — probe, pick, return — and a node does not look busy until
+    the job has been *submitted* to it. The upload happens between selecting and
+    submitting, so every ``run`` process launched in the same instant saw the
+    whole fleet idle and picked the same node, piling a burst onto one machine
+    while the rest idled. Claiming the node atomically, ordered by last use, is
+    what spreads a burst.
+
+    Callers MUST release via :func:`release_node` when the run finishes — the
+    returned client carries ``node_id`` for that.
     """
     nodes = list_nodes()
     if not nodes:
@@ -59,7 +76,7 @@ def select_node(task_id: str = "") -> ComfyUIApi:
         )
 
     while True:
-        idle: list[tuple[ComfyUIApi, dict]] = []
+        idle_ids: list[str] = []
         nonblocking: list[tuple[ComfyUIApi, dict]] = []
         reachable = 0
 
@@ -86,28 +103,57 @@ def select_node(task_id: str = "") -> ComfyUIApi:
                 continue
 
             if running == 0:
-                idle.append((api, nd))
+                idle_ids.append(nd["id"])
 
         if reachable == 0:
             raise NodeNotFoundError(
                 "No ComfyUI node is reachable. Check the server URLs and try again."
             )
 
-        if idle:
-            best = min(idle, key=lambda x: len(x[0].get_queue().get("queue_pending", [])))
-            output.debug(f"[scheduler] selected idle node '{best[1]['name']}' ({best[1]['url']})")
-            return best[0]
+        # Claim atomically: another process may take the node first, in which
+        # case the candidate is simply gone and the loop retries.
+        claimed = _claim_node(idle_ids, task_id)
+        if claimed is not None:
+            api = to_api(claimed, task_id)
+            api.node_id = claimed["id"]
+            output.debug(
+                f"[scheduler] claimed node '{claimed['name']}' ({claimed['url']})"
+            )
+            return api
 
         if nonblocking:
             best = nonblocking[0]
+            api = best[0]
+            api.node_id = best[1]["id"]
             output.debug(
                 f"[scheduler] selected non-blocking proxy '{best[1]['name']}' "
                 f"({best[1]['url']})"
             )
-            return best[0]
+            return api
 
-        output.debug("[scheduler] all nodes busy (blocking=true), waiting for an idle node...")
+        if idle_ids:
+            # Every idle node is reserved by a run that is still starting up.
+            output.debug("[scheduler] all idle nodes are reserved; waiting...")
+        else:
+            output.debug("[scheduler] all nodes busy (blocking=true), waiting for an idle node...")
         time.sleep(5)
+
+
+def release_node(node_id: str, task_id: str = "") -> bool:
+    """Release a node reserved by :func:`select_node`."""
+    released = _release_node(node_id, task_id)
+    if released:
+        output.debug(f"[scheduler] released node '{node_id}'")
+    return released
+
+
+def release_all() -> int:
+    """Clear every reservation. For a run that died without releasing."""
+    count = 0
+    for nd in list_nodes():
+        if nd.get("reserved") and _release_node(nd["id"]):
+            count += 1
+    return count
 
 
 def to_api(node: dict[str, Any], task_id: str = "") -> ComfyUIApi:
