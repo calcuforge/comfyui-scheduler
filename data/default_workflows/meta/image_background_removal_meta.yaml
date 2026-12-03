@@ -1,0 +1,22 @@
+id: image_background_removal
+status: enabled
+preferred_nodes: [gpu-524-8188, gpu-524-8189]
+api_json_file: data/default_workflows/workflow/image_background_removal.json
+type: image-to-image
+purpose: background removal to a transparent RGBA PNG (BiRefNet / Lucida, ComfyUI core nodes)
+output_type: image
+command_example: |
+  comfyui-scheduler run -w image_background_removal -i '{"image_file": "C:/Users/anson/Downloads/sprite.png", "model": "lucida.safetensors"}'
+input_node_mapping:
+  image_file:
+    description: The image to cut out
+    node_input_field: "image"
+    node_meta_title: "Load Image"
+    value_type: file
+    required: true
+  model:
+    description: 'Background removal model: "birefnet.safetensors" (BiRefNet general, default) or "lucida.safetensors" (BiRefNet_HR fine-tune for illustrations, glows, glass and text)'
+    node_input_field: "bg_removal_name"
+    node_meta_title: "Load Background Removal Model"
+    value_type: string
+    required: false

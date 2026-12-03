@@ -46,12 +46,27 @@ def clear_nodes() -> None:
     _clear_nodes()
 
 
-def select_node(task_id: str = "") -> ComfyUIApi:
+def resolve_node_ids(keys: list[str] | None, nodes: list[dict[str, Any]] | None = None) -> list[str]:
+    """Node ids for a list of node ids, names or urls (unknown keys are dropped)."""
+    if not keys:
+        return []
+    nodes = list_nodes() if nodes is None else nodes
+    wanted = {str(k).rstrip("/") for k in keys}
+    return [n["id"] for n in nodes
+            if n["id"] in wanted or n.get("name") in wanted or n["url"].rstrip("/") in wanted]
+
+
+def select_node(task_id: str = "", affinity: str = "",
+                preferred_nodes: list[str] | None = None,
+                others_preferred_nodes: list[str] | None = None) -> ComfyUIApi:
     """Select a node with scheduling logic, and RESERVE it.
 
     Rules (in priority order):
     1. Among blocking nodes that are reachable, idle (``queue_running == 0``)
-       and not already reserved, claim the least-recently-used one.
+       and not already reserved, claim the best one for the workflow
+       (``claim_node``: its preferred node, then a node still holding the same
+       affinity group's models, then one no other workflow prefers, oldest use
+       first within each).
     2. Otherwise, if any non-blocking proxy node exists, pick it (it exposes
        only POST /execute and handles concurrency internally, so it is always
        eligible).
@@ -74,6 +89,8 @@ def select_node(task_id: str = "") -> ComfyUIApi:
         raise NodeNotFoundError(
             "No nodes registered.  Use 'comfyui-scheduler node add --url URL' first."
         )
+    preferred_ids = resolve_node_ids(preferred_nodes, nodes)
+    others_ids = set(resolve_node_ids(others_preferred_nodes, nodes)) - set(preferred_ids)
 
     while True:
         idle_ids: list[str] = []
@@ -112,12 +129,15 @@ def select_node(task_id: str = "") -> ComfyUIApi:
 
         # Claim atomically: another process may take the node first, in which
         # case the candidate is simply gone and the loop retries.
-        claimed = _claim_node(idle_ids, task_id)
+        claimed = _claim_node(idle_ids, task_id, affinity=affinity,
+                              preferred_ids=preferred_ids, others_preferred_ids=others_ids)
         if claimed is not None:
             api = to_api(claimed, task_id)
             api.node_id = claimed["id"]
+            warm = bool(affinity) and claimed.get("last_workflow") == affinity
             output.debug(
                 f"[scheduler] claimed node '{claimed['name']}' ({claimed['url']})"
+                f"{' preferred' if claimed['id'] in preferred_ids else ''}{' warm' if warm else ''}"
             )
             return api
 

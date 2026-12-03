@@ -9,8 +9,18 @@
 #     user: ""
 #     password: ""
 #     blocking: true
-- id: node1
-  url: "${BACKEND_PROXY_ENDPOINT}"
+# 192.168.5.24 双 RTX 3080（同一台机器，共享 /data/model）
+# comfyui-1 -> GPU0:8188, comfyui-2 -> GPU1:8189
+- id: gpu-524-8188
+  url: "http://192.168.5.24:8188"
   user: ""
   password: ""
-  blocking: false
+  name: gpu-524-8188
+  blocking: true
+
+- id: gpu-524-8189
+  url: "http://192.168.5.24:8189"
+  user: ""
+  password: ""
+  name: gpu-524-8189
+  blocking: true

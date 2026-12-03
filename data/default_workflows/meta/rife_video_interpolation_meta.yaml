@@ -1,0 +1,21 @@
+id: rife_video_interpolation
+status: enabled
+api_json_file: data/default_workflows/workflow/rife_video_interpolation.json
+type: video-interpolation
+purpose: AI frame interpolation of a video (RIFE 4.9, ComfyUI-Frame-Interpolation; MIT), the result saved at 60 fps
+output_type: video
+command_example: |
+  comfyui-scheduler run -w rife_video_interpolation -i '{"video_file": "C:/Users/anson/Downloads/clip.mp4", "multiplier": 8}'
+input_node_mapping:
+  video_file:
+    description: Source video whose frames are interpolated between
+    node_input_field: "file"
+    node_meta_title: "LoadVideo"
+    value_type: file
+    required: true
+  multiplier:
+    description: How many times the frames go up (2 puts one new frame in each gap)
+    node_input_field: "multiplier"
+    node_meta_title: "RIFE VFI"
+    value_type: int
+    required: true

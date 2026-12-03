@@ -1,0 +1,34 @@
+id: qwen_image_edit_2511_single_image
+status: enabled
+affinity_group: qwen_image_edit_2511
+api_json_file: data/default_workflows/workflow/image_qwen_image_edit_2511_single_image.json
+type: image-to-image
+purpose: image editing with a single reference image (Qwen-Image-Edit-2511, Apache-2.0, Lightning 8 steps)
+output_type: image
+command_example: |
+  comfyui-scheduler run -w qwen_image_edit_2511_single_image -i '{"image_file": "C:/Users/anson/Downloads/desert.png", "prompt": "make it night"}'
+input_node_mapping:
+  image_file:
+    description: The source image to edit (output keeps its size)
+    node_input_field: "image"
+    node_meta_title: "Load Image"
+    value_type: file
+    required: true
+  prompt:
+    description: Edit instruction (no built-in prompt enhancer - say exactly what to change and what to keep)
+    node_input_field: "prompt"
+    node_meta_title: "Text Encode (Positive)"
+    value_type: string
+    required: true
+  negative_prompt:
+    description: Negative prompt (little effect at cfg 1 with the Lightning LoRA)
+    node_input_field: "prompt"
+    node_meta_title: "Text Encode (Negative)"
+    value_type: string
+    required: false
+  seed:
+    description: Random seed
+    node_input_field: "seed"
+    node_meta_title: "KSampler"
+    value_type: int
+    required: false

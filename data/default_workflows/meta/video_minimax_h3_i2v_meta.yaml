@@ -1,5 +1,5 @@
 id: minimax_h3_i2v
-status: enabled
+status: disabled
 api_json_file: data/default_workflows/workflow/video_minimax_h3_i2v.json
 type: image-to-video
 purpose: image-to-video requests with MiniMax H3 (video + audio)

@@ -67,7 +67,7 @@ Example:
 
 ## Behavior
 
-- **Load balancing:** Auto-selects the least-busy registered node (smallest queue_running + queue_pending).
+- **Load balancing:** Auto-selects an idle registered node by workflow affinity: the workflow's `preferred_nodes`, then a node that last ran the same `affinity_group` (models still loaded), then one no other workflow prefers; least recently used within each tier (see README).
 - **Blocks until completion:** Opens a WebSocket, waits for execution to finish or error.
 - **Credentials:** Always taken from locally stored node config — register nodes before running.
 - **Output:** Prints one download URL per generated file to stdout.

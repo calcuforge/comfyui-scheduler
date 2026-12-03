@@ -1,5 +1,6 @@
 id: qwen_image_2_1_edit_double_image
-status: enabled
+status: disabled
+affinity_group: qwen_image_2_1
 api_json_file: data/default_workflows/workflow/image_qwen_image_2_1_image_edit_double_image.json
 type: image-to-image
 purpose: image editing with two reference images (Qwen-Image 2.1)

@@ -283,11 +283,24 @@ comfyui-scheduler node add --id node-a --url http://10.0.0.5:8188
 comfyui-scheduler node add --id node-b --url http://10.0.0.6:8188
 comfyui-scheduler node add --id node-c --url http://10.0.0.7:8188
 
-# Auto-selects the least busy node
+# Auto-selects an idle node, by workflow affinity
 comfyui-scheduler run -w my_workflow -i '{...}'
 ```
 
-All workflow execution uses automatic least-busy node selection.
+A run only goes to an idle, unreserved node. Among those, loading a workflow's models is the slow part, so the choice is by tier, then least recently used within a tier:
+
+1. a node listed in the workflow meta's `preferred_nodes` (node ids, names or urls);
+2. a node whose last run had the same affinity key - the meta's `affinity_group` (workflows that share models) or else the workflow id - so its models are still loaded;
+3. a node no other workflow prefers;
+4. any other idle node.
+
+```yaml
+# meta yaml (both optional)
+affinity_group: qwen_image_2_1     # shared by the Qwen-Image edit and t2i workflows
+preferred_nodes: [gpu-524-8188, gpu-524-8189]   # soft: when both are busy the run goes elsewhere
+```
+
+A burst still spreads over the fleet: the first job lands on the warm node, the rest on the next tiers. `comfyui-scheduler --debug run ...` logs the claimed node with `preferred` / `warm`.
 
 ### `status` — Check node availability
 
@@ -351,7 +364,7 @@ from comfyui_cli import node_manager, node_db, workflow_db
 
 # Node management
 node_db.add_node(node_id="node1", url="http://127.0.0.1:8188")
-api = node_manager.select_node()  # picks the least busy node
+api = node_manager.select_node(affinity="my_workflow")  # picks and reserves an idle node (release_node when done)
 
 # Execute a workflow
 result = executor_run(

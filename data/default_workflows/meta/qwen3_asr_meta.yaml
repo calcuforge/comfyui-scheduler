@@ -1,5 +1,5 @@
 id: qwen3_asr
-status: enabled
+status: disabled
 api_json_file: data/default_workflows/workflow/qwen3_asr.json
 type: speech_to_text
 purpose: Automatic speech recognition — transcribe audio to text with Qwen3-ASR

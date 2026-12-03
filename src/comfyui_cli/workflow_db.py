@@ -70,11 +70,37 @@ def get_connection(db_path: Path) -> sqlite3.Connection:
             workflow_config     TEXT    NOT NULL,
             command_example     TEXT    NOT NULL DEFAULT '',
             created_at          TEXT    NOT NULL,
-            updated_at          TEXT    NOT NULL
+            updated_at          TEXT    NOT NULL,
+            affinity_group      TEXT    NOT NULL DEFAULT '',
+            preferred_nodes     TEXT    NOT NULL DEFAULT '[]'
         )
         """
     )
+    # Scheduling columns added later; an older database gets them here.
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(workflow)")}
+    for column, declaration in (("affinity_group", "TEXT NOT NULL DEFAULT ''"),
+                                ("preferred_nodes", "TEXT NOT NULL DEFAULT '[]'")):
+        if column not in existing:
+            conn.execute(f"ALTER TABLE workflow ADD COLUMN {column} {declaration}")
+    conn.commit()
     return conn
+
+
+def scheduling(conn: sqlite3.Connection, workflow_id: str) -> tuple[str, list[str], list[str]]:
+    """How to place *workflow_id*: ``(affinity key, its preferred nodes, nodes other workflows prefer)``.
+
+    The affinity key is the meta's ``affinity_group`` (workflows sharing their
+    models, e.g. the Qwen-Image edits and text-to-image) or else the id.
+    """
+    rows = conn.execute("SELECT id, affinity_group, preferred_nodes FROM workflow").fetchall()
+    affinity, own, others = workflow_id, [], []
+    for wid, group, preferred in rows:
+        nodes = json.loads(preferred or "[]")
+        if wid == workflow_id:
+            affinity, own = (group or wid), nodes
+        else:
+            others.extend(nodes)
+    return affinity, own, others
 
 
 def upsert_workflow(conn: sqlite3.Connection, meta: dict, workflow_config: dict) -> None:
@@ -83,13 +109,17 @@ def upsert_workflow(conn: sqlite3.Connection, meta: dict, workflow_config: dict)
     mapping_json = json.dumps(meta.get("input_node_mapping", {}), ensure_ascii=False)
     wf_json = json.dumps(workflow_config, ensure_ascii=False)
 
+    preferred = meta.get("preferred_nodes") or []
+    if isinstance(preferred, str):
+        preferred = [preferred]
     conn.execute(
         """
         INSERT INTO workflow (id, status, type, purpose, output_type,
                               input_node_mapping, workflow_config,
                               command_example,
-                              created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                              created_at, updated_at,
+                              affinity_group, preferred_nodes)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             status             = excluded.status,
             type               = excluded.type,
@@ -98,7 +128,9 @@ def upsert_workflow(conn: sqlite3.Connection, meta: dict, workflow_config: dict)
             input_node_mapping = excluded.input_node_mapping,
             workflow_config    = excluded.workflow_config,
             command_example    = excluded.command_example,
-            updated_at         = excluded.updated_at
+            updated_at         = excluded.updated_at,
+            affinity_group     = excluded.affinity_group,
+            preferred_nodes    = excluded.preferred_nodes
         """,
         (
             meta["id"],
@@ -111,6 +143,8 @@ def upsert_workflow(conn: sqlite3.Connection, meta: dict, workflow_config: dict)
             meta.get("command_example", "").strip(),
             now,
             now,
+            str(meta.get("affinity_group") or "").strip(),
+            json.dumps([str(n) for n in preferred], ensure_ascii=False),
         ),
     )
 

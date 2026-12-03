@@ -60,7 +60,8 @@ def _node_table() -> str:
             updated_at   TEXT    NOT NULL,
             last_used_at TEXT    NOT NULL DEFAULT '',
             reserved_at  TEXT    NOT NULL DEFAULT '',
-            reserved_by  TEXT    NOT NULL DEFAULT ''
+            reserved_by  TEXT    NOT NULL DEFAULT '',
+            last_workflow TEXT   NOT NULL DEFAULT ''
         )
     """
 
@@ -72,6 +73,7 @@ _ADDED_COLUMNS = (
     ("last_used_at", "TEXT NOT NULL DEFAULT ''"),
     ("reserved_at", "TEXT NOT NULL DEFAULT ''"),
     ("reserved_by", "TEXT NOT NULL DEFAULT ''"),
+    ("last_workflow", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -106,6 +108,9 @@ def _row_to_node(row: Any) -> dict[str, Any]:
         # TTL to interpret, so report the conclusion rather than making every
         # caller re-derive it.
         "reserved": bool(reserved_at) and reserved_at >= _stale_before(),
+        # The affinity key of the last workflow claimed onto this node: its
+        # models are most likely still loaded there.
+        "last_workflow": row[9] or "",
     }
 
 
@@ -118,12 +123,24 @@ def _stale_before(ttl: float | None = None) -> str:
 
 
 _NODE_COLUMNS = ("id, url, user, password, name, blocking, "
-                 "last_used_at, reserved_at, reserved_by")
+                 "last_used_at, reserved_at, reserved_by, last_workflow")
+
+
+def _id_list(ids: list[str] | set[str] | None) -> tuple[str, tuple[str, ...]]:
+    """SQL ``IN (...)`` placeholders for *ids*; an empty list matches no node.
+
+    (Empty becomes ``('')`` - no node id is empty - rather than ``(NULL)``, under
+    which ``NOT IN`` is never true.)
+    """
+    ids = tuple(ids or ())
+    return (",".join("?" * len(ids)) if ids else "''"), ids
 
 
 def claim_node(eligible_ids: list[str], task_id: str,
-               ttl: float | None = None) -> dict[str, Any] | None:
-    """Atomically reserve the least-recently-used eligible node.
+               ttl: float | None = None, affinity: str = "",
+               preferred_ids: list[str] | None = None,
+               others_preferred_ids: list[str] | set[str] | None = None) -> dict[str, Any] | None:
+    """Atomically reserve the best eligible node for a workflow.
 
     Two properties matter, and neither is optional:
 
@@ -131,10 +148,22 @@ def claim_node(eligible_ids: list[str], task_id: str,
       transaction, so concurrent ``run`` processes are serialised on the claim.
       Reading first and writing afterwards would leave exactly the race this
       function exists to close.
-    * **Least-recently-used ordering.** Among free nodes the oldest
-      ``last_used_at`` wins — never the lowest id. Ordering by id makes the
-      first-listed node win every tie, which is how a whole burst ended up on
-      one node while five sat idle.
+    * **Least-recently-used ordering within a tier.** Among equally good free
+      nodes the oldest ``last_used_at`` wins — never the lowest id. Ordering by
+      id makes the first-listed node win every tie, which is how a whole burst
+      ended up on one node while five sat idle.
+
+    Workflow affinity: loading a workflow's models onto a node is the slow part
+    of a run, so a free node is chosen by tier before age:
+
+    0. a node the workflow names in ``preferred_nodes``;
+    1. a node whose last claimed workflow has the same *affinity* key (its
+       models are still loaded);
+    2. a node no other workflow prefers;
+    3. any other free node.
+
+    Only free nodes are ever candidates, so a burst still spreads over the whole
+    fleet: the first job lands on the warm node, the rest on the next tiers.
 
     Returns the claimed node, or None when every eligible node is already
     reserved by another run.
@@ -143,20 +172,29 @@ def claim_node(eligible_ids: list[str], task_id: str,
         return None
 
     stale_before = _stale_before(ttl)
+    eligible_sql, eligible = _id_list(eligible_ids)
+    preferred_sql, preferred = _id_list(preferred_ids)
+    others_sql, others = _id_list(others_preferred_ids)
 
     conn = _open()
     try:
         conn.execute("BEGIN IMMEDIATE")
-        placeholders = ",".join("?" * len(eligible_ids))
         row = conn.execute(
             f"""
             SELECT {_NODE_COLUMNS} FROM node
-            WHERE id IN ({placeholders})
+            WHERE id IN ({eligible_sql})
               AND (reserved_at = '' OR reserved_at < ?)
-            ORDER BY last_used_at ASC, id ASC
+            ORDER BY
+              CASE
+                WHEN id IN ({preferred_sql}) THEN 0
+                WHEN ? <> '' AND last_workflow = ? THEN 1
+                WHEN id NOT IN ({others_sql}) THEN 2
+                ELSE 3
+              END,
+              last_used_at ASC, id ASC
             LIMIT 1
             """,
-            (*eligible_ids, stale_before),
+            (*eligible, stale_before, *preferred, affinity, affinity, *others),
         ).fetchone()
 
         if row is None:
@@ -165,9 +203,9 @@ def claim_node(eligible_ids: list[str], task_id: str,
 
         now = _now()
         conn.execute(
-            "UPDATE node SET last_used_at = ?, reserved_at = ?, reserved_by = ? "
-            "WHERE id = ?",
-            (now, now, task_id, row[0]),
+            "UPDATE node SET last_used_at = ?, reserved_at = ?, reserved_by = ?, "
+            "last_workflow = ? WHERE id = ?",
+            (now, now, task_id, affinity, row[0]),
         )
         conn.execute("COMMIT")
         return _row_to_node(row)

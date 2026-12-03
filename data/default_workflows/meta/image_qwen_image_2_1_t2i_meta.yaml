@@ -1,5 +1,6 @@
 id: qwen_image_2_1_t2i
-status: enabled
+status: disabled
+affinity_group: qwen_image_2_1
 api_json_file: data/default_workflows/workflow/image_qwen_image_2_1_t2i.json
 type: text_to_image
 purpose: text-to-image requests with Qwen-Image 2.1

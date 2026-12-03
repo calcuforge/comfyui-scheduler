@@ -197,12 +197,15 @@ def run_cmd(
         db_path = workflow_db.ensure_db(project_root)
         conn = workflow_db.get_connection(db_path)
         row = conn.execute(
-            "SELECT workflow_config, input_node_mapping, output_type FROM workflow WHERE id = ?",
+            "SELECT workflow_config, input_node_mapping, output_type, status FROM workflow WHERE id = ?",
             (workflow_id,),
         ).fetchone()
         conn.close()
         if not row:
             output.error(f"Workflow not found: {workflow_id}")
+        if row[3] == "disabled":
+            # Its models may no longer be on the nodes: refuse rather than fail on a node.
+            output.error(f"Workflow is disabled: {workflow_id}")
         workflow_config = json.loads(row[0])
         mapping = json.loads(row[1])
         output_type = row[2]
@@ -298,9 +301,19 @@ def run_cmd(
         output.debug(f"[auto] {len(nodes)} node(s) registered.")
 
     # -- auto-select node --------------------------------------------------
+    # Workflow affinity: prefer the workflow's preferred nodes, then a node that
+    # last ran the same affinity group (models still loaded), then nodes no other
+    # workflow prefers.
+    conn = workflow_db.get_connection(workflow_db.ensure_db(project_root))
+    affinity, preferred, others = workflow_db.scheduling(conn, workflow_id or "")
+    conn.close()
+    if not workflow_id:
+        affinity = f"file:{Path(workflow_file).as_posix()}"
     task_id = str(uuid.uuid4())
     try:
-        api = node_manager.select_node(task_id=task_id)
+        api = node_manager.select_node(task_id=task_id, affinity=affinity,
+                                       preferred_nodes=preferred,
+                                       others_preferred_nodes=others)
     except node_db.NodeNotFoundError as exc:
         output.error(str(exc))
 
